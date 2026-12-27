@@ -16,6 +16,9 @@ export interface ParsedRelativeUrl {
   slashes: null
 }
 
+const DUMMY_ORIGIN = 'http://n'
+const DUMMY_BASE = new URL(DUMMY_ORIGIN)
+
 /**
  * Parses path-relative urls (e.g. `/hello/world?foo=bar`). If url isn't path-relative
  * (e.g. `./hello`) then at least base must be.
@@ -37,28 +40,31 @@ export function parseRelativeUrl(
   base?: string,
   parseQuery = true
 ): ParsedRelativeUrl | Omit<ParsedRelativeUrl, 'query'> {
-  const globalBase = new URL(
-    typeof window === 'undefined' ? 'http://n' : getLocationOrigin()
-  )
+  const isServer = typeof window === 'undefined'
+  const globalBase = isServer ? DUMMY_BASE : new URL(getLocationOrigin())
 
   const resolvedBase = base
     ? new URL(base, globalBase)
     : url.startsWith('.')
-      ? new URL(
-          typeof window === 'undefined' ? 'http://n' : window.location.href
-        )
+      ? isServer
+        ? DUMMY_BASE
+        : new URL(window.location.href)
       : globalBase
 
-  const { pathname, searchParams, search, hash, href, origin } = url.startsWith(
-    '/'
-  )
+  const parsedUrl = url.startsWith('/')
     ? // 'http://localhost:3000///' would be received as '///' in Node.js' IncomingMessage
       // See https://nodejs.org/api/http.html#messageurl
       // Not using `origin` to support other protocols
-      new URL(`${resolvedBase.protocol}//${resolvedBase.host}${url}`)
+      new URL(
+        resolvedBase === DUMMY_BASE
+          ? `${DUMMY_ORIGIN}${url}`
+          : `${resolvedBase.protocol}//${resolvedBase.host}${url}`
+      )
     : new URL(url, resolvedBase)
 
-  if (origin !== globalBase.origin) {
+  const { pathname, search, hash, href, origin } = parsedUrl
+
+  if (origin !== (isServer ? DUMMY_ORIGIN : globalBase.origin)) {
     throw new Error(`invariant: invalid relative URL, router received ${url}`)
   }
 
@@ -69,7 +75,11 @@ export function parseRelativeUrl(
     pathname,
     port: null,
     protocol: null,
-    query: parseQuery ? searchParamsToUrlQuery(searchParams) : undefined,
+    query: parseQuery
+      ? search.length === 0
+        ? {}
+        : searchParamsToUrlQuery(parsedUrl.searchParams)
+      : undefined,
     search,
     hash,
     href: href.slice(origin.length),

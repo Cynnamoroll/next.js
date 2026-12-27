@@ -38,7 +38,13 @@ export function getRouteMatcher({
       const match = routeMatch[group.pos]
       if (match !== undefined) {
         if (group.repeat) {
-          params[key] = match.split('/').map(decodeParam)
+          const segments = match.split('/')
+          if (match.includes('%')) {
+            for (let j = 0; j < segments.length; j++) {
+              segments[j] = decodeParam(segments[j])
+            }
+          }
+          params[key] = segments
         } else {
           params[key] = decodeParam(match)
         }

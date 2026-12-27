@@ -3,20 +3,19 @@ import type { ParsedUrlQuery } from 'querystring'
 export function getRenderedSearch(query: ParsedUrlQuery): string {
   // Inlined implementation of querystring.encode, which is not available in
   // the Edge runtime.
-  const pairs = []
+  let search = ''
   for (const key in query) {
     const value = query[key]
     if (value == null) continue
     if (Array.isArray(value)) {
-      for (const v of value) {
-        pairs.push(
-          `${encodeURIComponent(key)}=${encodeURIComponent(String(v))}`
-        )
+      if (value.length === 0) continue
+      const encodedKey = encodeURIComponent(key)
+      for (let i = 0; i < value.length; i++) {
+        const v = value[i]
+        search += `${search.length === 0 ? '?' : '&'}${encodedKey}=${encodeURIComponent(typeof v === 'string' ? v : String(v))}`
       }
     } else {
-      pairs.push(
-        `${encodeURIComponent(key)}=${encodeURIComponent(String(value))}`
-      )
+      search += `${search.length === 0 ? '?' : '&'}${encodeURIComponent(key)}=${encodeURIComponent(typeof value === 'string' ? value : String(value))}`
     }
   }
 
@@ -25,28 +24,26 @@ export function getRenderedSearch(query: ParsedUrlQuery): string {
   // TODO: We're a bit inconsistent about this. The x-nextjs-rewritten-query
   // header omits the leading question mark. Should refactor to always do
   // that instead.
-  if (pairs.length === 0) {
-    // If the search string is empty, return an empty string.
-    return ''
-  }
-  // Prepend '?' to the search params string.
-  return '?' + pairs.join('&')
+  return search
 }
 
 export function searchParamsToUrlQuery(
   searchParams: URLSearchParams
 ): ParsedUrlQuery {
   const query: ParsedUrlQuery = {}
-  for (const [key, value] of searchParams.entries()) {
+  if (searchParams.size === 0) {
+    return query
+  }
+  searchParams.forEach((value, key) => {
     const existing = query[key]
-    if (typeof existing === 'undefined') {
+    if (existing === undefined) {
       query[key] = value
     } else if (Array.isArray(existing)) {
       existing.push(value)
     } else {
       query[key] = [existing, value]
     }
-  }
+  })
   return query
 }
 
@@ -67,13 +64,15 @@ function stringifyUrlQueryParam(param: unknown): string {
 
 export function urlQueryToSearchParams(query: ParsedUrlQuery): URLSearchParams {
   const searchParams = new URLSearchParams()
-  for (const [key, value] of Object.entries(query)) {
+  for (const key in query) {
+    if (!Object.prototype.hasOwnProperty.call(query, key)) continue
+    const value = query[key]
     if (Array.isArray(value)) {
-      for (const item of value) {
-        searchParams.append(key, stringifyUrlQueryParam(item))
+      for (let i = 0; i < value.length; i++) {
+        searchParams.append(key, stringifyUrlQueryParam(value[i]))
       }
     } else {
-      searchParams.set(key, stringifyUrlQueryParam(value))
+      searchParams.append(key, stringifyUrlQueryParam(value))
     }
   }
   return searchParams

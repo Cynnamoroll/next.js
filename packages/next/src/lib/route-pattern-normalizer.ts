@@ -16,6 +16,12 @@ import type { Token } from 'next/dist/compiled/path-to-regexp'
  */
 export const PARAM_SEPARATOR = '_NEXTSEP_'
 
+const INTERCEPTION_ROUTE_PARAM_RE = /\/\(\.{1,3}\):[^/\s]+/
+const ADJACENT_PARAMS_RE = /:[a-zA-Z_][a-zA-Z0-9_]*:[a-zA-Z_][a-zA-Z0-9_]*/
+const INTERCEPTION_NORMALIZE_RE = /(\([^)]*\)):([^/\s]+)/g
+const ADJACENT_NORMALIZE_RE = /:([^:/\s)]+)(?=:)/g
+const STRIP_NORMALIZED_SEP_RE = new RegExp(`\\)${PARAM_SEPARATOR}`, 'g')
+
 /**
  * Detects if a route pattern needs normalization for path-to-regexp compatibility.
  */
@@ -25,13 +31,13 @@ export function hasAdjacentParameterIssues(route: string): boolean {
   // Check for interception route markers followed immediately by parameters
   // Pattern: /(.):param, /(..):param, /(...):param, /(.)(.):param etc.
   // These patterns cause "Must have text between two parameters" errors
-  if (/\/\(\.{1,3}\):[^/\s]+/.test(route)) {
+  if (INTERCEPTION_ROUTE_PARAM_RE.test(route)) {
     return true
   }
 
   // Check for basic adjacent parameters without separators
   // Pattern: :param1:param2 (but not :param* or other URL patterns)
-  if (/:[a-zA-Z_][a-zA-Z0-9_]*:[a-zA-Z_][a-zA-Z0-9_]*/.test(route)) {
+  if (ADJACENT_PARAMS_RE.test(route)) {
     return true
   }
 
@@ -47,12 +53,15 @@ export function normalizeAdjacentParameters(route: string): string {
 
   // Handle interception route patterns: (.):param -> (.)_NEXTSEP_:param
   normalized = normalized.replace(
-    /(\([^)]*\)):([^/\s]+)/g,
+    INTERCEPTION_NORMALIZE_RE,
     `$1${PARAM_SEPARATOR}:$2`
   )
 
   // Handle other adjacent parameter patterns: :param1:param2 -> :param1_NEXTSEP_:param2
-  normalized = normalized.replace(/:([^:/\s)]+)(?=:)/g, `:$1${PARAM_SEPARATOR}`)
+  normalized = normalized.replace(
+    ADJACENT_NORMALIZE_RE,
+    `:$1${PARAM_SEPARATOR}`
+  )
 
   return normalized
 }
@@ -112,7 +121,7 @@ export function stripNormalizedSeparators(pathname: string): string {
   // Remove separator after interception route markers
   // Pattern: (.)_NEXTSEP_ -> (.), (..)_NEXTSEP_ -> (..), etc.
   // The separator appears after the closing paren of interception markers
-  return pathname.replace(new RegExp(`\\)${PARAM_SEPARATOR}`, 'g'), ')')
+  return pathname.replace(STRIP_NORMALIZED_SEP_RE, ')')
 }
 
 /**
