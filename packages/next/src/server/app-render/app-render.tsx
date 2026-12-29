@@ -211,6 +211,7 @@ import {
   createDynamicValidationState,
   trackAllowedDynamicAccess,
   throwIfDisallowedDynamic,
+  hasDynamicMetadataInStaticShell,
   PreludeState,
   logDisallowedDynamicError,
   trackDynamicHoleInStaticShell,
@@ -2065,6 +2066,7 @@ async function getRSCPayload(
     staleTimeIterable?: AsyncIterable<number>
     stageByteLengthsPromise?: Promise<Array<number>>
     runtimePrefetchStream?: ReadableStream<Uint8Array>
+    onMetadataResolved?: () => void
   }
 ): Promise<InitialRSCPayload & { P: ReactNode }> {
   const {
@@ -2073,6 +2075,7 @@ async function getRSCPayload(
     staleTimeIterable,
     stageByteLengthsPromise,
     runtimePrefetchStream,
+    onMetadataResolved,
   } = options
   const injectedCSS = new Set<string>()
   const injectedJS = new Set<string>()
@@ -2108,6 +2111,7 @@ async function getRSCPayload(
     metadataContext: createMetadataContext(ctx.renderOpts),
     interpolatedParams: ctx.interpolatedParams,
     serveStreamingMetadata,
+    onMetadataResolved,
   })
 
   const preloadCallbacks: PreloadCallbacks = []
@@ -7616,28 +7620,25 @@ async function validateStaticShellAtStage(
                 isPrerenderInterruptedError(err) ||
                 clientReactSignal.aborted
               ) {
-                const componentStack = errorInfo.componentStack
-                if (typeof componentStack === 'string') {
-                  if (ensureStaticLevel === EnsureStaticLevel.Navigation) {
-                    trackDynamicAccessInStaticRoute(
-                      err,
-                      workStore,
-                      componentStack,
-                      dynamicValidation,
-                      clientDynamicTracking,
-                      stageIsPartial,
-                      dynamicHoleKind
-                    )
-                  } else {
-                    trackDynamicHoleInStaticShell(
-                      err,
-                      workStore,
-                      componentStack,
-                      dynamicValidation,
-                      clientDynamicTracking,
-                      dynamicHoleKind
-                    )
-                  }
+                if (ensureStaticLevel === EnsureStaticLevel.Navigation) {
+                  trackDynamicAccessInStaticRoute(
+                    err,
+                    workStore,
+                    errorInfo,
+                    dynamicValidation,
+                    clientDynamicTracking,
+                    stageIsPartial,
+                    dynamicHoleKind
+                  )
+                } else {
+                  trackDynamicHoleInStaticShell(
+                    err,
+                    workStore,
+                    errorInfo,
+                    dynamicValidation,
+                    clientDynamicTracking,
+                    dynamicHoleKind
+                  )
                 }
                 return
               }
@@ -8095,65 +8096,56 @@ async function validateInstantConfigs(
               signal: reactSignal,
               onBrowserBailout: (err: unknown, errorInfo: ErrorInfo) => {
                 if (!reactSignal.aborted) {
-                  const componentStack = errorInfo.componentStack
-                  if (typeof componentStack === 'string') {
-                    trackThrownErrorInNavigation(
-                      workStore,
-                      instantValidationState,
-                      err,
-                      componentStack,
-                      ctx.reactBrowserBailout,
-                      'browser-bailout'
-                    )
-                  }
+                  trackThrownErrorInNavigation(
+                    workStore,
+                    instantValidationState,
+                    err,
+                    errorInfo,
+                    ctx.reactBrowserBailout,
+                    'browser-bailout'
+                  )
                 }
               },
               onError: (err: unknown, errorInfo: ErrorInfo) => {
                 if (isPrerenderInterruptedError(err) || reactSignal.aborted) {
-                  const componentStack = errorInfo.componentStack
-                  if (typeof componentStack === 'string') {
-                    trackDynamicHoleInNavigation(
-                      err,
-                      workStore,
-                      componentStack,
-                      instantValidationState,
-                      clientDynamicTracking,
-                      dynamicHoleKind,
-                      boundaryState
-                    )
-                  }
+                  trackDynamicHoleInNavigation(
+                    err,
+                    workStore,
+                    errorInfo,
+                    instantValidationState,
+                    clientDynamicTracking,
+                    dynamicHoleKind,
+                    boundaryState
+                  )
                   return
                 } else if (!reactSignal.aborted) {
-                  const componentStack = errorInfo.componentStack
-                  if (typeof componentStack === 'string') {
-                    let errorForDisplay = err
-                    if (process.env.NODE_ENV === 'production') {
-                      // In production (i.e. build validation), Flight omits everything except the digest
-                      // when serializing errors, which makes them very unfriendly for debugging.
-                      // Map the deserialized errors back to their original error object to make it more useful.
-                      if (
-                        err &&
-                        typeof err === 'object' &&
-                        'digest' in err &&
-                        typeof err.digest === 'string'
-                      ) {
-                        const serverError =
-                          workStore.reactServerErrorsByDigest.get(err.digest)
-                        if (serverError !== undefined) {
-                          errorForDisplay = serverError
-                        }
+                  let errorForDisplay = err
+                  if (process.env.NODE_ENV === 'production') {
+                    // In production (i.e. build validation), Flight omits everything except the digest
+                    // when serializing errors, which makes them very unfriendly for debugging.
+                    // Map the deserialized errors back to their original error object to make it more useful.
+                    if (
+                      err &&
+                      typeof err === 'object' &&
+                      'digest' in err &&
+                      typeof err.digest === 'string'
+                    ) {
+                      const serverError =
+                        workStore.reactServerErrorsByDigest.get(err.digest)
+                      if (serverError !== undefined) {
+                        errorForDisplay = serverError
                       }
                     }
-
-                    trackThrownErrorInNavigation(
-                      workStore,
-                      instantValidationState,
-                      errorForDisplay,
-                      componentStack,
-                      ctx.reactBrowserBailout,
-                      'error'
-                    )
                   }
+
+                  trackThrownErrorInNavigation(
+                    workStore,
+                    instantValidationState,
+                    errorForDisplay,
+                    errorInfo,
+                    ctx.reactBrowserBailout,
+                    'error'
+                  )
                 }
 
                 if (isReactLargeShellError(err)) {
@@ -9807,6 +9799,9 @@ async function prerenderToStream(
       const stageByteLengthsDeferred =
         createPromiseWithResolvers<Array<number>>()
 
+      let isMetadataResolved = false
+      let metadataResolvedBeforeFlush = false
+
       const finalServerPayload = await workUnitAsyncStorage.run(
         finalServerPayloadPrerenderStore,
         getRSCPayload,
@@ -9816,6 +9811,9 @@ async function prerenderToStream(
           is404: responseStatus.statusCode === 404,
           isPrerendering: true,
           stageByteLengthsPromise: stageByteLengthsDeferred.promise,
+          onMetadataResolved: () => {
+            isMetadataResolved = true
+          },
         }
       )
 
@@ -9957,6 +9955,10 @@ async function prerenderToStream(
         () => {
           if (checkUnexpectedAbort()) return
 
+          // Capture before the final task boundary so Flight flushes the
+          // resolved metadata chunk before aborting in the next task.
+          metadataResolvedBeforeFlush = isMetadataResolved
+
           // Finish the accumulators. We need to wait for Flight to flush the result into the stream,
           // which is scheduled in a (fast) immediate, so we do this in a separate task
           // (fast immediates will be drained at the end of the task, so in the next task we know we're done flushing)
@@ -10091,7 +10093,9 @@ async function prerenderToStream(
       // In a static prerender, we don't know which kind of data caused a dynamic hole.
       const dynamicHoleKind = DynamicHoleKind.RuntimeOrDynamic
 
-      let dynamicValidation = createDynamicValidationState()
+      let dynamicValidation = createDynamicValidationState(
+        metadataResolvedBeforeFlush
+      )
 
       const finalClientOnHeaders = createOnHeadersCallback(appendHeader)
 
@@ -10128,30 +10132,24 @@ async function prerenderToStream(
                     isPrerenderInterruptedError(err) ||
                     finalClientReactController.signal.aborted
                   ) {
-                    const componentStack: string | undefined =
-                      // TODO(as-any): pre-existing cast, not yet reviewed
-                      // eslint-disable-next-line @next/internal/no-as-any
-                      (errorInfo as any).componentStack
-                    if (typeof componentStack === 'string') {
-                      if (ensureStaticLevel === EnsureStaticLevel.Navigation) {
-                        trackDynamicAccessInStaticRoute(
-                          err,
-                          workStore,
-                          componentStack,
-                          dynamicValidation,
-                          clientDynamicTracking,
-                          resultIsPartial,
-                          dynamicHoleKind
-                        )
-                      } else {
-                        trackAllowedDynamicAccess(
-                          err,
-                          workStore,
-                          componentStack,
-                          dynamicValidation,
-                          clientDynamicTracking
-                        )
-                      }
+                    if (ensureStaticLevel === EnsureStaticLevel.Navigation) {
+                      trackDynamicAccessInStaticRoute(
+                        err,
+                        workStore,
+                        errorInfo,
+                        dynamicValidation,
+                        clientDynamicTracking,
+                        resultIsPartial,
+                        dynamicHoleKind
+                      )
+                    } else {
+                      trackAllowedDynamicAccess(
+                        err,
+                        workStore,
+                        errorInfo,
+                        dynamicValidation,
+                        clientDynamicTracking
+                      )
                     }
                     return
                   }
@@ -10212,7 +10210,10 @@ async function prerenderToStream(
         )
       }
 
-      if (dynamicValidation.hasDynamicMetadata && !preludeIsEmpty) {
+      if (
+        !preludeIsEmpty &&
+        hasDynamicMetadataInStaticShell(dynamicValidation)
+      ) {
         metadata.headers ??= {}
         metadata.headers[NEXT_PRELUDE_METADATA_HEADER] = '0'
       }
@@ -10790,19 +10791,13 @@ async function prerenderToStream(
                     isPrerenderInterruptedError(clientError) ||
                     errorClientReactController.signal.aborted
                   ) {
-                    const componentStack: string | undefined =
-                      // TODO(as-any): pre-existing cast, not yet reviewed
-                      // eslint-disable-next-line @next/internal/no-as-any
-                      (errorInfo as any).componentStack
-                    if (typeof componentStack === 'string') {
-                      trackAllowedDynamicAccess(
-                        clientError,
-                        workStore,
-                        componentStack,
-                        errorDynamicValidation,
-                        errorClientDynamicTracking
-                      )
-                    }
+                    trackAllowedDynamicAccess(
+                      clientError,
+                      workStore,
+                      errorInfo,
+                      errorDynamicValidation,
+                      errorClientDynamicTracking
+                    )
                     return
                   }
 

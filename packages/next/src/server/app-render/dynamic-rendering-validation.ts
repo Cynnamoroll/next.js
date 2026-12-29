@@ -55,6 +55,45 @@ import { createUnrenderedSegmentError } from '../../shared/lib/instant-messages'
 import { getReactBrowserBailoutReason } from '../../shared/lib/lazy-dynamic/react-browser-bailout'
 import type { DynamicTrackingState } from './dynamic-rendering'
 
+export type ErrorInfoWithComponentStack = {
+  readonly componentStack?: string | null
+}
+
+enum PendingDynamicAccessKind {
+  AllowedDynamic = 0,
+  StaticShell = 1,
+  StaticRoute = 2,
+}
+
+type PendingDynamicAccess = {
+  kind: PendingDynamicAccessKind
+  dynamicReason: unknown
+  workStore: WorkStore
+  errorInfo: ErrorInfoWithComponentStack
+  syncDynamicError: Error | null
+  ownerStack: string | null
+  isServerPartial: boolean
+  holeKind: StaticValidationHoleKind
+}
+
+enum PendingInstantValidationEventKind {
+  DynamicHole = 0,
+  ThrownError = 1,
+}
+
+type PendingInstantValidationEvent = {
+  kind: PendingInstantValidationEventKind
+  workStore: WorkStore
+  errorInfo: ErrorInfoWithComponentStack
+  reasonOrThrownValue: unknown
+  syncDynamicError: Error | null
+  ownerStack: string | null
+  holeKind: InstantValidationHoleKind
+  allBoundariesRendered: boolean
+  reactBrowserBailout: boolean
+  source: 'error' | 'browser-bailout'
+}
+
 // Stores dynamic reasons used during an SSR render.
 export type DynamicValidationState = {
   hasSuspenseAboveBody: boolean
@@ -63,9 +102,25 @@ export type DynamicValidationState = {
   hasDynamicViewport: boolean
   hasAllowedDynamic: boolean
   dynamicErrors: Array<Error>
+  /**
+   * True when the server prerender confirmed metadata resolved statically
+   * before abort, so no pending hole can originate from MetadataBoundary.
+   */
+  hasStaticMetadata: boolean
+  /**
+   * Deferred prerender `onError` entries whose `errorInfo.componentStack`
+   * getter is evaluated lazily only when validation needs them.
+   */
+  pendingDynamicAccesses: Array<PendingDynamicAccess>
+  /**
+   * Next unread index in `pendingDynamicAccesses`.
+   */
+  pendingDynamicAccessIndex: number
 }
 
-export function createDynamicValidationState(): DynamicValidationState {
+export function createDynamicValidationState(
+  hasStaticMetadata = false
+): DynamicValidationState {
   return {
     hasSuspenseAboveBody: false,
     hasDynamicMetadata: false,
@@ -73,7 +128,32 @@ export function createDynamicValidationState(): DynamicValidationState {
     hasDynamicViewport: false,
     hasAllowedDynamic: false,
     dynamicErrors: [],
+    hasStaticMetadata,
+    pendingDynamicAccesses: [],
+    pendingDynamicAccessIndex: 0,
   }
+}
+
+function captureOwnerStack(): string | null {
+  if (process.env.NODE_ENV !== 'production') {
+    const React = require('react') as typeof import('react')
+    return React.captureOwnerStack ? React.captureOwnerStack() : null
+  }
+  return null
+}
+
+function clearPendingDynamicAccesses(
+  dynamicValidation: DynamicValidationState
+): void {
+  dynamicValidation.pendingDynamicAccesses.length = 0
+  dynamicValidation.pendingDynamicAccessIndex = 0
+}
+
+function clearPendingInstantValidationEvents(
+  dynamicValidation: InstantValidationState
+): void {
+  dynamicValidation.pendingEvents.length = 0
+  dynamicValidation.pendingEventIndex = 0
 }
 
 function getPendingClientSyncDynamicError(
@@ -185,13 +265,41 @@ function trackOutletSuspenseAboveBody(
 export function trackDynamicAccessInStaticRoute(
   dynamicReason: unknown,
   workStore: WorkStore,
-  componentStack: string,
+  errorInfo: ErrorInfoWithComponentStack,
   dynamicValidation: DynamicValidationState,
   clientDynamic: DynamicTrackingState,
   isServerPartial: boolean,
   kind: StaticValidationHoleKind
 ) {
-  const syncDynamicError = getPendingClientSyncDynamicError(clientDynamic)
+  dynamicValidation.pendingDynamicAccesses.push({
+    kind: PendingDynamicAccessKind.StaticRoute,
+    dynamicReason,
+    workStore,
+    errorInfo,
+    syncDynamicError: getPendingClientSyncDynamicError(clientDynamic),
+    ownerStack: captureOwnerStack(),
+    isServerPartial,
+    holeKind: kind,
+  })
+}
+
+function evaluateDynamicAccessInStaticRoute(
+  entry: PendingDynamicAccess,
+  dynamicValidation: DynamicValidationState
+) {
+  const componentStack = entry.errorInfo.componentStack
+  if (typeof componentStack !== 'string') {
+    return
+  }
+
+  const {
+    dynamicReason,
+    workStore,
+    syncDynamicError,
+    ownerStack,
+    isServerPartial,
+    holeKind: kind,
+  } = entry
 
   if (hasOutletRegex.test(componentStack)) {
     trackOutletSuspenseAboveBody(componentStack, dynamicValidation)
@@ -202,7 +310,8 @@ export function trackDynamicAccessInStaticRoute(
       addErrorContext(
         createMetadataErrorInStaticRoute(kind, workStore.route),
         componentStack,
-        null
+        null,
+        ownerStack
       )
     )
     return
@@ -212,7 +321,8 @@ export function trackDynamicAccessInStaticRoute(
       addErrorContext(
         createViewportErrorInStaticRoute(kind, workStore.route),
         componentStack,
-        null
+        null,
+        ownerStack
       )
     )
     return
@@ -255,7 +365,8 @@ export function trackDynamicAccessInStaticRoute(
       addErrorContext(
         createBodyErrorInStaticRoute(kind, workStore.route),
         componentStack,
-        null
+        null,
+        ownerStack
       )
     )
     return
@@ -268,7 +379,7 @@ export function trackDynamicAccessInStaticRoute(
 
   if (isClientHookDynamicError(dynamicReason)) {
     dynamicValidation.dynamicErrors.push(
-      addErrorContext(dynamicReason, componentStack, null)
+      addErrorContext(dynamicReason, componentStack, null, ownerStack)
     )
     return
   }
@@ -282,7 +393,8 @@ export function trackDynamicAccessInStaticRoute(
         // that server data is complete
         createBodyError(kind, workStore.route),
     componentStack,
-    null
+    null,
+    ownerStack
   )
   dynamicValidation.dynamicErrors.push(error)
 }
@@ -290,13 +402,33 @@ export function trackDynamicAccessInStaticRoute(
 export function trackAllowedDynamicAccess(
   dynamicReason: unknown,
   workStore: WorkStore,
-  componentStack: string,
+  errorInfo: ErrorInfoWithComponentStack,
   dynamicValidation: DynamicValidationState,
   clientDynamic: DynamicTrackingState
 ) {
-  const dynamicHoleKind = DynamicHoleKind.RuntimeOrDynamic
+  dynamicValidation.pendingDynamicAccesses.push({
+    kind: PendingDynamicAccessKind.AllowedDynamic,
+    dynamicReason,
+    workStore,
+    errorInfo,
+    syncDynamicError: getPendingClientSyncDynamicError(clientDynamic),
+    ownerStack: captureOwnerStack(),
+    isServerPartial: false,
+    holeKind: DynamicHoleKind.RuntimeOrDynamic,
+  })
+}
 
-  const syncDynamicError = getPendingClientSyncDynamicError(clientDynamic)
+function evaluateAllowedDynamicAccess(
+  entry: PendingDynamicAccess,
+  dynamicValidation: DynamicValidationState
+) {
+  const componentStack = entry.errorInfo.componentStack
+  if (typeof componentStack !== 'string') {
+    return
+  }
+
+  const dynamicHoleKind = DynamicHoleKind.RuntimeOrDynamic
+  const { dynamicReason, workStore, syncDynamicError, ownerStack } = entry
 
   if (hasOutletRegex.test(componentStack)) {
     trackOutletSuspenseAboveBody(componentStack, dynamicValidation)
@@ -330,7 +462,7 @@ export function trackAllowedDynamicAccess(
 
   if (isClientHookDynamicError(dynamicReason)) {
     dynamicValidation.dynamicErrors.push(
-      addErrorContext(dynamicReason, componentStack, null)
+      addErrorContext(dynamicReason, componentStack, null, ownerStack)
     )
     return
   }
@@ -338,7 +470,8 @@ export function trackAllowedDynamicAccess(
   const error = addErrorContext(
     createBodyError(dynamicHoleKind, workStore.route),
     componentStack,
-    null
+    null,
+    ownerStack
   )
   dynamicValidation.dynamicErrors.push(error)
   return
@@ -386,6 +519,8 @@ export type InstantValidationState = {
   /** Per-slot config factories. Index 0 is the root config (fallback).
    * Indices 1+ correspond to slot marker components in the tree. */
   slotStacks: Array<(() => Error) | null>
+  pendingEvents: Array<PendingInstantValidationEvent>
+  pendingEventIndex: number
 }
 
 export function createInstantValidationState(
@@ -402,19 +537,51 @@ export function createInstantValidationState(
     thrownErrorsOutsideBoundary: [],
     browserBailoutsOutsideBoundary: [],
     slotStacks,
+    pendingEvents: [],
+    pendingEventIndex: 0,
   }
 }
 
 export function trackDynamicHoleInNavigation(
   dynamicReason: unknown,
   workStore: WorkStore,
-  componentStack: string,
+  errorInfo: ErrorInfoWithComponentStack,
   dynamicValidation: InstantValidationState,
   clientDynamic: DynamicTrackingState,
   kind: InstantValidationHoleKind,
   boundaryState: ValidationBoundaryTracking
 ) {
-  const syncDynamicError = getPendingClientSyncDynamicError(clientDynamic)
+  dynamicValidation.pendingEvents.push({
+    kind: PendingInstantValidationEventKind.DynamicHole,
+    workStore,
+    errorInfo,
+    reasonOrThrownValue: dynamicReason,
+    syncDynamicError: getPendingClientSyncDynamicError(clientDynamic),
+    ownerStack: captureOwnerStack(),
+    holeKind: kind,
+    allBoundariesRendered: allRequiredBoundariesRendered(boundaryState),
+    reactBrowserBailout: false,
+    source: 'error',
+  })
+}
+
+function evaluateDynamicHoleInNavigation(
+  entry: PendingInstantValidationEvent,
+  dynamicValidation: InstantValidationState
+) {
+  const componentStack = entry.errorInfo.componentStack
+  if (typeof componentStack !== 'string') {
+    return
+  }
+
+  const {
+    reasonOrThrownValue: dynamicReason,
+    workStore,
+    syncDynamicError,
+    ownerStack,
+    holeKind: kind,
+    allBoundariesRendered,
+  } = entry
 
   if (hasOutletRegex.test(componentStack)) {
     // We don't need to track that this is dynamic. It is only so when something else is also dynamic.
@@ -432,7 +599,8 @@ export function trackDynamicHoleInNavigation(
     const error = addErrorContext(
       createMetadataError(kind, workStore.route),
       componentStack,
-      effectiveCreateInstantStack
+      effectiveCreateInstantStack,
+      ownerStack
     )
     dynamicValidation.dynamicMetadata = error
     return
@@ -441,7 +609,8 @@ export function trackDynamicHoleInNavigation(
     const error = addErrorContext(
       createViewportError(kind, workStore.route),
       componentStack,
-      effectiveCreateInstantStack
+      effectiveCreateInstantStack,
+      ownerStack
     )
     dynamicValidation.dynamicErrors.push(error)
     return
@@ -458,7 +627,7 @@ export function trackDynamicHoleInNavigation(
     // If we managed to render all the validation boundaries, that means
     // that the client holes aren't blocking validation and we can disregard them.
     // Note that we don't even care whether they have suspense or not.
-    if (allRequiredBoundariesRendered(boundaryState)) {
+    if (allBoundariesRendered) {
       dynamicValidation.hasAllowedClientDynamicAboveBoundary = true
       dynamicValidation.hasAllowedDynamic = true // Holes outside the boundary contribute to allowing dynamic metadata
       return
@@ -471,7 +640,8 @@ export function trackDynamicHoleInNavigation(
       const error = addErrorContext(
         new Error(message),
         componentStack,
-        effectiveCreateInstantStack
+        effectiveCreateInstantStack,
+        ownerStack
       )
       dynamicValidation.validationPreventingErrors.push(error)
       return
@@ -524,7 +694,8 @@ export function trackDynamicHoleInNavigation(
       addErrorContext(
         dynamicReason,
         componentStack,
-        effectiveCreateInstantStack
+        effectiveCreateInstantStack,
+        ownerStack
       )
     )
     return
@@ -533,7 +704,8 @@ export function trackDynamicHoleInNavigation(
   const error = addErrorContext(
     createBodyErrorInNavigation(kind, workStore.route),
     componentStack,
-    effectiveCreateInstantStack
+    effectiveCreateInstantStack,
+    ownerStack
   )
   dynamicValidation.dynamicErrors.push(error)
   return
@@ -648,10 +820,41 @@ export function trackThrownErrorInNavigation(
   workStore: WorkStore,
   dynamicValidation: InstantValidationState,
   thrownValue: unknown,
-  componentStack: string,
+  errorInfo: ErrorInfoWithComponentStack,
   reactBrowserBailout: boolean,
   source: 'error' | 'browser-bailout'
 ) {
+  dynamicValidation.pendingEvents.push({
+    kind: PendingInstantValidationEventKind.ThrownError,
+    workStore,
+    errorInfo,
+    reasonOrThrownValue: thrownValue,
+    syncDynamicError: null,
+    ownerStack: captureOwnerStack(),
+    holeKind: DynamicHoleKind.Dynamic,
+    allBoundariesRendered: false,
+    reactBrowserBailout,
+    source,
+  })
+}
+
+function evaluateThrownErrorInNavigation(
+  entry: PendingInstantValidationEvent,
+  dynamicValidation: InstantValidationState
+) {
+  const componentStack = entry.errorInfo.componentStack
+  if (typeof componentStack !== 'string') {
+    return
+  }
+
+  const {
+    workStore,
+    reasonOrThrownValue: thrownValue,
+    reactBrowserBailout,
+    source,
+    ownerStack,
+  } = entry
+
   const boundaryLocation =
     hasInstantValidationBoundaryRegex.exec(componentStack)
   if (!boundaryLocation) {
@@ -667,7 +870,7 @@ export function trackThrownErrorInNavigation(
         ? `Browser-only rendering was requested during validation: ${reason}`
         : 'Browser-only rendering was requested by `browser()` during validation.'
       dynamicValidation.browserBailoutsOutsideBoundary.push(
-        addErrorContext(new Error(message), componentStack, null)
+        addErrorContext(new Error(message), componentStack, null, ownerStack)
       )
       return
     }
@@ -684,7 +887,8 @@ export function trackThrownErrorInNavigation(
         { cause: thrownValue }
       ),
       componentStack,
-      null
+      null,
+      ownerStack
     )
     dynamicValidation.thrownErrorsOutsideBoundary.push(error)
   } else {
@@ -718,7 +922,8 @@ export function trackThrownErrorInNavigation(
     const error = addErrorContext(
       new Error(message, { cause: thrownValue }),
       componentStack,
-      null // TODO(instant-validation-build): conflicting use of cause
+      null, // TODO(instant-validation-build): conflicting use of cause
+      ownerStack
     )
     dynamicValidation.validationPreventingErrors.push(error)
   }
@@ -727,12 +932,39 @@ export function trackThrownErrorInNavigation(
 export function trackDynamicHoleInStaticShell(
   dynamicReason: unknown,
   workStore: WorkStore,
-  componentStack: string,
+  errorInfo: ErrorInfoWithComponentStack,
   dynamicValidation: DynamicValidationState,
   clientDynamic: DynamicTrackingState,
   kind: DynamicHoleKind.Runtime | DynamicHoleKind.Dynamic
 ) {
-  const syncDynamicError = getPendingClientSyncDynamicError(clientDynamic)
+  dynamicValidation.pendingDynamicAccesses.push({
+    kind: PendingDynamicAccessKind.StaticShell,
+    dynamicReason,
+    workStore,
+    errorInfo,
+    syncDynamicError: getPendingClientSyncDynamicError(clientDynamic),
+    ownerStack: captureOwnerStack(),
+    isServerPartial: false,
+    holeKind: kind,
+  })
+}
+
+function evaluateDynamicHoleInStaticShell(
+  entry: PendingDynamicAccess,
+  dynamicValidation: DynamicValidationState
+) {
+  const componentStack = entry.errorInfo.componentStack
+  if (typeof componentStack !== 'string') {
+    return
+  }
+
+  const {
+    dynamicReason,
+    workStore,
+    syncDynamicError,
+    ownerStack,
+    holeKind: kind,
+  } = entry
 
   if (hasOutletRegex.test(componentStack)) {
     trackOutletSuspenseAboveBody(componentStack, dynamicValidation)
@@ -741,7 +973,8 @@ export function trackDynamicHoleInStaticShell(
     const error = addErrorContext(
       createMetadataError(kind, workStore.route),
       componentStack,
-      null
+      null,
+      ownerStack
     )
     dynamicValidation.dynamicMetadata = error
     return
@@ -749,7 +982,8 @@ export function trackDynamicHoleInStaticShell(
     const error = addErrorContext(
       createViewportError(kind, workStore.route),
       componentStack,
-      null
+      null,
+      ownerStack
     )
     dynamicValidation.dynamicErrors.push(error)
     return
@@ -776,7 +1010,7 @@ export function trackDynamicHoleInStaticShell(
 
   if (isClientHookDynamicError(dynamicReason)) {
     dynamicValidation.dynamicErrors.push(
-      addErrorContext(dynamicReason, componentStack, null)
+      addErrorContext(dynamicReason, componentStack, null, ownerStack)
     )
     return
   }
@@ -786,10 +1020,53 @@ export function trackDynamicHoleInStaticShell(
       ? createRuntimeBodyError(workStore.route)
       : createDynamicBodyError(workStore.route),
     componentStack,
-    null
+    null,
+    ownerStack
   )
   dynamicValidation.dynamicErrors.push(error)
   return
+}
+
+function evaluateNextPendingDynamicAccess(
+  dynamicValidation: DynamicValidationState
+): void {
+  const index = dynamicValidation.pendingDynamicAccessIndex
+  const entry = dynamicValidation.pendingDynamicAccesses[index]
+  dynamicValidation.pendingDynamicAccessIndex = index + 1
+  switch (entry.kind) {
+    case PendingDynamicAccessKind.AllowedDynamic:
+      evaluateAllowedDynamicAccess(entry, dynamicValidation)
+      break
+    case PendingDynamicAccessKind.StaticShell:
+      evaluateDynamicHoleInStaticShell(entry, dynamicValidation)
+      break
+    case PendingDynamicAccessKind.StaticRoute:
+      evaluateDynamicAccessInStaticRoute(entry, dynamicValidation)
+      break
+    default:
+      entry.kind satisfies never
+  }
+}
+
+function evaluateAllPendingInstantValidationEvents(
+  dynamicValidation: InstantValidationState
+): void {
+  const events = dynamicValidation.pendingEvents
+  for (let i = dynamicValidation.pendingEventIndex; i < events.length; i++) {
+    const entry = events[i]
+    dynamicValidation.pendingEventIndex = i + 1
+    switch (entry.kind) {
+      case PendingInstantValidationEventKind.DynamicHole:
+        evaluateDynamicHoleInNavigation(entry, dynamicValidation)
+        break
+      case PendingInstantValidationEventKind.ThrownError:
+        evaluateThrownErrorInNavigation(entry, dynamicValidation)
+        break
+      default:
+        entry.kind satisfies never
+    }
+  }
+  clearPendingInstantValidationEvents(dynamicValidation)
 }
 
 /**
@@ -799,14 +1076,9 @@ export function trackDynamicHoleInStaticShell(
 function addErrorContext(
   error: Error,
   componentStack: string,
-  createInstantStack: (() => Error) | null
+  createInstantStack: (() => Error) | null,
+  ownerStack: string | null
 ) {
-  let ownerStack: string | null = null
-  if (process.env.NODE_ENV !== 'production') {
-    const React = require('react') as typeof import('react')
-    ownerStack = React.captureOwnerStack ? React.captureOwnerStack() : null
-  }
-
   if (createInstantStack !== null) {
     error.cause = createInstantStack()
   }
@@ -844,6 +1116,30 @@ export function throwIfSyncIOUsed(
   }
 }
 
+export function hasDynamicMetadataInStaticShell(
+  dynamicValidation: DynamicValidationState
+): boolean {
+  if (dynamicValidation.hasDynamicMetadata) {
+    clearPendingDynamicAccesses(dynamicValidation)
+    return true
+  }
+  if (dynamicValidation.hasStaticMetadata) {
+    clearPendingDynamicAccesses(dynamicValidation)
+    return false
+  }
+  while (
+    dynamicValidation.pendingDynamicAccessIndex <
+    dynamicValidation.pendingDynamicAccesses.length
+  ) {
+    evaluateNextPendingDynamicAccess(dynamicValidation)
+    if (dynamicValidation.hasDynamicMetadata) {
+      break
+    }
+  }
+  clearPendingDynamicAccesses(dynamicValidation)
+  return dynamicValidation.hasDynamicMetadata
+}
+
 export function throwIfDisallowedDynamic(
   workStore: WorkStore,
   prelude: PreludeState,
@@ -853,20 +1149,50 @@ export function throwIfDisallowedDynamic(
 ): void {
   const dynamicHoleKind = DynamicHoleKind.RuntimeOrDynamic
 
-  throwIfSyncIOUsed(workStore, serverDynamic)
+  if (serverDynamic.syncDynamicErrorWithStack) {
+    clearPendingDynamicAccesses(dynamicValidation)
+    throwIfSyncIOUsed(workStore, serverDynamic)
+  }
 
   // The dynamic metadata error is a mistake-detection signal. It fires when the
   // rest of the shell is otherwise fully static apart from metadata, suggesting
   // the dynamic data access in `generateMetadata` was probably unintentional.
   // That condition is independent of whether the user or build phase accepted
   // an empty shell, so we surface it before any opt-in bypass.
-  if (
-    prelude === PreludeState.Full &&
-    dynamicValidation.hasAllowedDynamic === false &&
-    dynamicValidation.hasDynamicMetadata
-  ) {
-    console.error(createMetadataError(dynamicHoleKind, workStore.route).message)
-    throw new StaticGenBailoutError()
+  if (prelude === PreludeState.Full) {
+    if (!dynamicValidation.hasStaticMetadata) {
+      while (
+        dynamicValidation.pendingDynamicAccessIndex <
+        dynamicValidation.pendingDynamicAccesses.length
+      ) {
+        if (dynamicValidation.hasAllowedDynamic) {
+          break
+        }
+        evaluateNextPendingDynamicAccess(dynamicValidation)
+      }
+    }
+
+    if (
+      dynamicValidation.hasAllowedDynamic === false &&
+      dynamicValidation.hasDynamicMetadata
+    ) {
+      clearPendingDynamicAccesses(dynamicValidation)
+      console.error(
+        createMetadataError(dynamicHoleKind, workStore.route).message
+      )
+      throw new StaticGenBailoutError()
+    }
+
+    if (
+      dynamicValidation.hasStaticMetadata ||
+      dynamicValidation.hasDynamicMetadata ||
+      dynamicValidation.pendingDynamicAccessIndex >=
+        dynamicValidation.pendingDynamicAccesses.length
+    ) {
+      clearPendingDynamicAccesses(dynamicValidation)
+    }
+
+    return
   }
 
   // Either flag expresses "this shell is allowed to be empty/blocking":
@@ -875,43 +1201,55 @@ export function throwIfDisallowedDynamic(
   //   - `hasSuspenseAboveBody` is the structural opt-in inside the user's root
   //     layout.
   // Treat them as synonyms for the purpose of bypassing shell-failure errors.
-  if (allowEmptyStaticShell || dynamicValidation.hasSuspenseAboveBody) {
+  if (allowEmptyStaticShell) {
+    clearPendingDynamicAccesses(dynamicValidation)
     return
   }
 
-  if (prelude !== PreludeState.Full) {
-    // We didn't have any sync bailouts but there may be user code which
-    // blocked the root. We would have captured these during the prerender
-    // and can log them here and then terminate the build/validating render
-    const dynamicErrors = dynamicValidation.dynamicErrors
-    if (dynamicErrors.length > 0) {
-      for (let i = 0; i < dynamicErrors.length; i++) {
-        logDisallowedDynamicError(workStore, dynamicErrors[i])
-      }
+  while (
+    dynamicValidation.pendingDynamicAccessIndex <
+    dynamicValidation.pendingDynamicAccesses.length
+  ) {
+    if (dynamicValidation.hasSuspenseAboveBody) {
+      break
+    }
+    evaluateNextPendingDynamicAccess(dynamicValidation)
+  }
+  clearPendingDynamicAccesses(dynamicValidation)
 
-      throw new StaticGenBailoutError()
+  if (dynamicValidation.hasSuspenseAboveBody) {
+    return
+  }
+
+  // We didn't have any sync bailouts but there may be user code which
+  // blocked the root. We would have captured these during the prerender
+  // and can log them here and then terminate the build/validating render
+  const dynamicErrors = dynamicValidation.dynamicErrors
+  if (dynamicErrors.length > 0) {
+    for (let i = 0; i < dynamicErrors.length; i++) {
+      logDisallowedDynamicError(workStore, dynamicErrors[i])
     }
 
-    // If we got this far then the only other thing that could be blocking
-    // the root is dynamic Viewport. If this is dynamic then
-    // you need to opt into that by adding a Suspense boundary above the body
-    // to indicate your are ok with fully dynamic rendering.
-    if (dynamicValidation.hasDynamicViewport) {
-      console.error(
-        createViewportError(dynamicHoleKind, workStore.route).message
-      )
-      throw new StaticGenBailoutError()
-    }
+    throw new StaticGenBailoutError()
+  }
 
-    if (prelude === PreludeState.Empty) {
-      // If we ever get this far then we messed up the tracking of invalid dynamic.
-      // We still adhere to the constraint that you must produce a shell but invite the
-      // user to report this as a bug in Next.js.
-      console.error(
-        `Route "${workStore.route}" did not produce a static shell and Next.js was unable to determine a reason. This is a bug in Next.js.`
-      )
-      throw new StaticGenBailoutError()
-    }
+  // If we got this far then the only other thing that could be blocking
+  // the root is dynamic Viewport. If this is dynamic then
+  // you need to opt into that by adding a Suspense boundary above the body
+  // to indicate your are ok with fully dynamic rendering.
+  if (dynamicValidation.hasDynamicViewport) {
+    console.error(createViewportError(dynamicHoleKind, workStore.route).message)
+    throw new StaticGenBailoutError()
+  }
+
+  if (prelude === PreludeState.Empty) {
+    // If we ever get this far then we messed up the tracking of invalid dynamic.
+    // We still adhere to the constraint that you must produce a shell but invite the
+    // user to report this as a bug in Next.js.
+    console.error(
+      `Route "${workStore.route}" did not produce a static shell and Next.js was unable to determine a reason. This is a bug in Next.js.`
+    )
+    throw new StaticGenBailoutError()
   }
 }
 
@@ -951,22 +1289,37 @@ export function getDisallowedReasonsInStaticRoute(
   isServerPartial: boolean
 ): Error[] {
   if (serverDynamic && serverDynamic.syncDynamicErrorWithStack) {
+    clearPendingDynamicAccesses(dynamicValidation)
     return [serverDynamic.syncDynamicErrorWithStack]
   }
 
   // We do a fallback shell prerender, but it's not meant to be validated --
   // we just need it to create the relevant prerender outputs.
   if (isFallbackShell) {
+    clearPendingDynamicAccesses(dynamicValidation)
     return []
   }
 
   // Suspense-above-body and `instant = false` bypass reporting
   // that the shell is blocked. However, if we have non-prerenderable server
   // data, we still have to error, regardless of those two.
-  if (
-    !isServerPartial &&
-    (allowEmptyStaticShell || dynamicValidation.hasSuspenseAboveBody)
+  if (!isServerPartial && allowEmptyStaticShell) {
+    clearPendingDynamicAccesses(dynamicValidation)
+    return []
+  }
+
+  while (
+    dynamicValidation.pendingDynamicAccessIndex <
+    dynamicValidation.pendingDynamicAccesses.length
   ) {
+    if (!isServerPartial && dynamicValidation.hasSuspenseAboveBody) {
+      break
+    }
+    evaluateNextPendingDynamicAccess(dynamicValidation)
+  }
+  clearPendingDynamicAccesses(dynamicValidation)
+
+  if (!isServerPartial && dynamicValidation.hasSuspenseAboveBody) {
     return []
   }
 
@@ -1009,13 +1362,31 @@ export function getStaticShellDisallowedDynamicReasons(
   // the dynamic data access in `generateMetadata` was probably unintentional.
   // That condition is independent of whether the user or build phase accepted
   // an empty shell, so we surface it before any opt-in bypass.
-  if (
-    prelude === PreludeState.Full &&
-    dynamicValidation.hasAllowedDynamic === false &&
-    dynamicValidation.dynamicErrors.length === 0 &&
-    dynamicValidation.dynamicMetadata
-  ) {
-    return [dynamicValidation.dynamicMetadata]
+  if (prelude === PreludeState.Full) {
+    if (!dynamicValidation.hasStaticMetadata) {
+      while (
+        dynamicValidation.pendingDynamicAccessIndex <
+        dynamicValidation.pendingDynamicAccesses.length
+      ) {
+        if (
+          dynamicValidation.hasAllowedDynamic ||
+          dynamicValidation.dynamicErrors.length > 0
+        ) {
+          break
+        }
+        evaluateNextPendingDynamicAccess(dynamicValidation)
+      }
+    }
+    clearPendingDynamicAccesses(dynamicValidation)
+
+    if (
+      dynamicValidation.hasAllowedDynamic === false &&
+      dynamicValidation.dynamicErrors.length === 0 &&
+      dynamicValidation.dynamicMetadata
+    ) {
+      return [dynamicValidation.dynamicMetadata]
+    }
+    return []
   }
 
   // Either flag expresses "this shell is allowed to be empty/blocking":
@@ -1024,29 +1395,43 @@ export function getStaticShellDisallowedDynamicReasons(
   //   - `hasSuspenseAboveBody` is the structural opt-in inside the user's root
   //     layout.
   // Treat them as synonyms for the purpose of bypassing shell-failure errors.
-  if (allowEmptyStaticShell || dynamicValidation.hasSuspenseAboveBody) {
+  if (allowEmptyStaticShell) {
+    clearPendingDynamicAccesses(dynamicValidation)
     return []
   }
 
-  if (prelude !== PreludeState.Full) {
-    // We didn't have any sync bailouts but there may be user code which
-    // blocked the root. We would have captured these during the prerender
-    // and can log them here and then terminate the build/validating render
-    const dynamicErrors = dynamicValidation.dynamicErrors
-    if (dynamicErrors.length > 0) {
-      return dynamicErrors
+  while (
+    dynamicValidation.pendingDynamicAccessIndex <
+    dynamicValidation.pendingDynamicAccesses.length
+  ) {
+    if (dynamicValidation.hasSuspenseAboveBody) {
+      break
     }
+    evaluateNextPendingDynamicAccess(dynamicValidation)
+  }
+  clearPendingDynamicAccesses(dynamicValidation)
 
-    if (prelude === PreludeState.Empty) {
-      // If we ever get this far then we messed up the tracking of invalid dynamic.
-      // We still adhere to the constraint that you must produce a shell but invite the
-      // user to report this as a bug in Next.js.
-      return [
-        new InvariantError(
-          `Route "${workStore.route}" did not produce a static shell and Next.js was unable to determine a reason.`
-        ),
-      ]
-    }
+  if (dynamicValidation.hasSuspenseAboveBody) {
+    return []
+  }
+
+  // We didn't have any sync bailouts but there may be user code which
+  // blocked the root. We would have captured these during the prerender
+  // and can log them here and then terminate the build/validating render
+  const dynamicErrors = dynamicValidation.dynamicErrors
+  if (dynamicErrors.length > 0) {
+    return dynamicErrors
+  }
+
+  if (prelude === PreludeState.Empty) {
+    // If we ever get this far then we messed up the tracking of invalid dynamic.
+    // We still adhere to the constraint that you must produce a shell but invite the
+    // user to report this as a bug in Next.js.
+    return [
+      new InvariantError(
+        `Route "${workStore.route}" did not produce a static shell and Next.js was unable to determine a reason.`
+      ),
+    ]
   }
   // We had a non-empty prelude and there are no dynamic holes
   return []
@@ -1078,9 +1463,12 @@ export function getNavigationDisallowedDynamicReasons(
   if (validationSampleTracking) {
     const { missingSampleErrors } = validationSampleTracking
     if (missingSampleErrors.length > 0) {
+      clearPendingInstantValidationEvents(dynamicValidation)
       return missingSampleErrors
     }
   }
+
+  evaluateAllPendingInstantValidationEvents(dynamicValidation)
 
   const { validationPreventingErrors } = dynamicValidation
   if (validationPreventingErrors.length > 0) {

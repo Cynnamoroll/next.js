@@ -38,6 +38,7 @@ export function createMetadataComponents({
   interpolatedParams,
   errorType,
   serveStreamingMetadata,
+  onMetadataResolved,
 }: {
   tree: LoaderTree
   pathname: string
@@ -46,6 +47,7 @@ export function createMetadataComponents({
   interpolatedParams: Params
   errorType?: MetadataErrorType | 'redirect'
   serveStreamingMetadata: boolean
+  onMetadataResolved?: () => void
 }): {
   Viewport: React.ComponentType
   Metadata: React.ComponentType
@@ -110,7 +112,9 @@ export function createMetadataComponents({
   }
 
   async function Metadata() {
-    return await getSelectedMetadata()
+    const result = await getSelectedMetadata()
+    onMetadataResolved?.()
+    return result
   }
   Metadata.displayName = 'Next.Metadata'
 
